@@ -447,7 +447,7 @@ def default_dl():
 CFG = os.path.join(HOME, ".config", "termux-panel-plus.json")
 BTNS = os.path.join(HOME, "panel-buttons.json")
 SELF = [sys.executable, "-u", os.path.abspath(__file__)]
-LONG = {"yt", "scrape", "ai", "fast", "hosts", "services", "update", "install", "ytinstall", "speed", "largest", "findf", "zip", "unzip"}
+LONG = {"yt", "scrape", "book", "ai", "fast", "hosts", "services", "update", "install", "ytinstall", "speed", "largest", "findf", "zip", "unzip"}
 PKG = {"dig": "dnsutils"}
 
 def cfg_load():
@@ -722,6 +722,7 @@ ACTIONS = {
  "install": ("hidden", "تثبيت", "", None,
              lambda p: ["pkg", "install", "-y", (lambda v: v if RE_PKG.match(v) else (_ for _ in ()).throw(ValueError("اسم حزمة غير صالح")))(str(p.get("pkg", "")))]),
  "scrape":  ("hidden", "سحب", "", None, scrape_cmd),
+  "book":    ("hidden", "استخراج كتاب", "", None, lambda p: book_cmd(p)),
  "ai":      ("hidden", "تلخيص بالذكاء الاصطناعي", "", None, ai_cmd),
  "yt":      ("hidden", "تحميل", "", None, ytdlp_cmd),
  "ytinstall": ("hidden", "تثبيت yt-dlp", "", None, lambda p: [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"]),
@@ -847,6 +848,7 @@ class H(BaseHTTPRequestHandler):
                 try: os.killpg(p.pid, signal.SIGTERM)
                 except Exception: p.terminate()
             return self.send(200, {"ok": True})
+        if r == "/api/books": return self.send(200, dict(pdfs=book_list(), done=book_done()))
         if r == "/api/run": return self.run(d)
         self.send(404, {"error": "?"})
 
@@ -1088,7 +1090,7 @@ details.help li{margin:3px 0}details.help code{background:#010409;border-radius:
 <div class="top"><b>لوحة تيرمكس</b><a href="intent:#Intent;package=com.termux;end">الطرفية ↗</a></div>
 <nav id="tabs">
  <button data-t="net">🌐 الشبكة</button><button data-t="device">📱 الجهاز</button><button data-t="dl">⬇ التحميل</button>
- <button data-t="files">📂 الملفات</button><button data-t="scrape">🕸 السحب</button><button data-t="more">📜 سكربتاتي</button>
+ <button data-t="files">📂 الملفات</button><button data-t="scrape">🕸 السحب</button><button data-t="book" onpointerdown="loadBooks()">📘 الكتب</button><button data-t="more">📜 سكربتاتي</button>
 </nav>
 <div class="dots" id="dots"></div>
 
@@ -1231,6 +1233,15 @@ details.help li{margin:3px 0}details.help code{background:#010409;border-radius:
  </div>
 </section>
 
+<section class="pane" id="p-book">
+ <h4>📘 استخراج الكتب (PDF)</h4>
+ <div class="note">تحلّل اللوحة كل صفحة (نص / ممسوحة / رسم) وتستخرج النص إلى ملف MD والصور إلى مجلد، وتكتب تقريراً. النتائج في <code>~/panel-books</code>. يحتاج حزمة poppler (تُطلب منك عند أول استخدام).</div>
+ <div class="row"><select id="bkSel"></select><button class="btn s" onclick="loadBooks()">🔄 تحديث القائمة</button></div>
+ <div class="row"><input id="bkPath" placeholder="أو الصق مسار ملف PDF هنا (اختياري)"></div>
+ <div class="row"><label><input type="checkbox" id="bkOcr"> شغّل OCR على الصفحات الممسوحة (بطيء، يحتاج tesseract)</label></div>
+ <div class="row"><button class="btn" onclick="go('book',{file:bkPath.value.trim()||bkSel.value,ocr:bkOcr.checked},loadBooks)">ابدأ الاستخراج</button></div>
+ <div class="note" id="bkNote"></div>
+</section>
 <section class="pane" id="p-more">
  <h4>⭐ أزراري</h4>
  <div class="grid" id="custom"></div>
@@ -1401,6 +1412,7 @@ async function dlList(){const el=$('dlf');if(!localStorage.dest)return el.innerH
  const r=await (await api("/api/dirs",{path:localStorage.dest,files:true})).json();if(r.noperm)return noPerm(el);el.innerHTML=rows(r,false);bindOps(el,dlList);}
 // ---------- منتقي المجلدات ----------
 let PKM='dl';
+async function loadBooks(){try{const r=await (await api("/api/books",{})).json();bkSel.innerHTML=r.pdfs.map(f=>`<option value="${esc(f.p)}">${esc(f.p.split('/').slice(-2).join('/'))} (${f.s})</option>`).join('')||'<option value="">لا توجد ملفات PDF</option>';bkNote.textContent=r.done.length?'مستخرَج سابقاً: '+r.done.join('، '):'';}catch(e){bkNote.textContent='تعذّر قراءة القائمة'}}
 async function openPick(m){PKM=m||'dl';$('pkh').textContent=PKM=='scrape'?'اختر مجلد حفظ نتائج السحب':'اختر مجلد الحفظ';pk.hidden=false;await pick(PKM=='scrape'?(M&&M.sdir)||'':localStorage.dest||'');}
 async function pick(path){const r=await (await api("/api/dirs",{path,any:PKM=='scrape'})).json();
  if(PKM=='scrape'){PK=r;$('pkp').textContent=r.rel+(r.writable?'':'  (للقراءة فقط)');$('pku').disabled=r.root;
@@ -1446,6 +1458,35 @@ async function view(kind,f){if(!f)return;const r=await (await api("/api/view",{k
 tab(localStorage.tab);load();
 </script></body></html>"""
 
+
+
+BOOKS = os.path.join(HOME, "panel-books")
+def book_cmd(p):
+    f = os.path.realpath(os.path.expanduser(str(p.get("file", "")).strip()))
+    if not (os.path.isfile(f) and f.lower().endswith(".pdf")): raise ValueError("اختر ملف PDF موجوداً")
+    if not shutil.which("pdftotext"): raise Missing("poppler", "الاستخراج يحتاج حزمة poppler")
+    return [sys.executable, "-u", os.path.abspath(__file__), "--book", f] + (["--ocr"] if p.get("ocr") else [])
+
+def book_list():
+    seen, out = set(), []
+    for r in (os.path.join(HOME, "storage", "downloads"), os.path.join(HOME, "storage", "shared"), HOME):
+        for dp, dn, fn in os.walk(r):
+            dn[:] = [d for d in dn if not d.startswith(".") and d not in ("panel-books", "panel-scraped")
+                     and not (dp == HOME and d == "storage")]
+            if dp.count(os.sep) - r.count(os.sep) >= 3: dn[:] = []
+            for f in fn:
+                if f.lower().endswith(".pdf"):
+                    p = os.path.realpath(os.path.join(dp, f))
+                    if p in seen: continue
+                    try: out.append((os.path.getmtime(p), p, os.path.getsize(p))); seen.add(p)
+                    except OSError: pass
+            if len(out) > 1500: break
+    out.sort(reverse=True)
+    return [dict(p=p, s=human(s)) for _, p, s in out[:200]]
+
+def book_done():
+    try: return sorted(os.listdir(BOOKS))[:50]
+    except OSError: return []
 
 def book_main(argv):
     """--book ملف.pdf [مجلد] [--ocr]: يصنّف صفحات الكتاب ويستخرج النص والصور (يحتاج poppler)."""
